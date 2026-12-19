@@ -764,8 +764,9 @@ func applyVulnDetails(vulns []vulnsource.Record, details map[string]vulnsource.R
 	}
 }
 
-// fetchVulnDetail retrieves a single advisory from OSV's /v1/vulns/{id}.
-func fetchVulnDetail(ctx context.Context, client *http.Client, baseURL, id string) (vulnsource.Record, error) {
+// fetchVulnDetail retrieves a single advisory from OSV's /v1/vulns/{id}. now
+// is the clock an HTTP-date Retry-After is read against.
+func fetchVulnDetail(ctx context.Context, client *http.Client, baseURL, id string, now func() time.Time) (vulnsource.Record, error) {
 	url := strings.TrimRight(baseURL, "/") + "/v1/vulns/" + id
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, http.NoBody)
 	if err != nil {
@@ -784,7 +785,7 @@ func fetchVulnDetail(ctx context.Context, client *http.Client, baseURL, id strin
 			return vulnsource.Record{}, retryableError{
 				err:        err,
 				throttled:  resp.StatusCode == http.StatusTooManyRequests,
-				retryAfter: parseRetryAfter(resp.Header.Get("Retry-After"), time.Now()),
+				retryAfter: parseRetryAfter(resp.Header.Get("Retry-After"), now()),
 			}
 		}
 		return vulnsource.Record{}, err

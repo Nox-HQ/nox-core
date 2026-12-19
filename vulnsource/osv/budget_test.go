@@ -36,7 +36,7 @@ type upstream struct {
 	attempts map[string]int
 	clock    *fakeClock
 	latency  time.Duration
-	answer   func(n, attempt int, id string) (status int, retryAfter string)
+	answer   func(n, attempt int, id string, elapsed time.Duration) (status int, retryAfter string)
 }
 
 func (u *upstream) client() *http.Client {
@@ -52,7 +52,7 @@ func (u *upstream) client() *http.Client {
 		u.mu.Unlock()
 		u.clock.tick(u.latency)
 
-		status, retryAfter := u.answer(n, attempt, id)
+		status, retryAfter := u.answer(n, attempt, id, u.clock.now().Sub(time.Unix(0, 0)))
 		if status == transportError {
 			return nil, errors.New("connection reset by peer")
 		}
@@ -107,7 +107,13 @@ func TestHydration_RetryBudgetIsPerRecord(t *testing.T) {
 	tests := []struct {
 		name    string
 		latency time.Duration
-		answer  func(call, attempt int, id string) (int, string)
+		// overlap is how many waits the fake clock lets run side by side;
+		// zero means hydrateConcurrency. A 429 cuts concurrency, down to one
+		// waiter, where dividing by eight would let a record wait eight times
+		// longer than the clock moves: rows with 429s count waits serially,
+		// which never lets the clock run slower than any one record's waiting.
+		overlap int
+		answer  func(call, attempt int, id string, elapsed time.Duration) (int, string)
 		// wantFailed is how many records must end unhydrated, -1 for all.
 		wantFailed int
 		check      func(t *testing.T, up *upstream, clock *fakeClock, failed []string)
@@ -115,7 +121,7 @@ func TestHydration_RetryBudgetIsPerRecord(t *testing.T) {
 		{
 			name:    "late 503s hydrate",
 			latency: 40 * time.Millisecond,
-			answer: func(call, attempt int, _ string) (int, string) {
+			answer: func(call, attempt int, _ string, _ time.Duration) (int, string) {
 				if late(call) && attempt == 1 {
 					return http.StatusServiceUnavailable, ""
 				}
@@ -130,7 +136,7 @@ func TestHydration_RetryBudgetIsPerRecord(t *testing.T) {
 		{
 			name:    "late transport errors hydrate",
 			latency: 40 * time.Millisecond,
-			answer: func(call, attempt int, _ string) (int, string) {
+			answer: func(call, attempt int, _ string, _ time.Duration) (int, string) {
 				if late(call) && attempt <= 2 {
 					return transportError, ""
 				}
@@ -138,10 +144,10 @@ func TestHydration_RetryBudgetIsPerRecord(t *testing.T) {
 			},
 		},
 		{
-			name:    "late 429s honour Retry-After and hydrate",
+			name:    "a late burst of 429s honours Retry-After and hydrates",
 			latency: 40 * time.Millisecond,
-			answer: func(call, attempt int, _ string) (int, string) {
-				if late(call) && attempt == 1 {
+			answer: func(call, attempt int, _ string, _ time.Duration) (int, string) {
+				if late(call) && call <= 1100 && attempt == 1 {
 					return http.StatusTooManyRequests, "3"
 				}
 				return http.StatusOK, ""
@@ -157,9 +163,23 @@ func TestHydration_RetryBudgetIsPerRecord(t *testing.T) {
 			},
 		},
 		{
+			name:    "a 30s rate-limit window without Retry-After hydrates",
+			latency: 40 * time.Millisecond,
+			overlap: 1,
+			answer:  throttleWindow(30*time.Second, ""),
+			check:   windowRefusedSome,
+		},
+		{
+			name:    "a 60s rate-limit window with Retry-After 20 hydrates",
+			latency: 40 * time.Millisecond,
+			overlap: 1,
+			answer:  throttleWindow(60*time.Second, "20"),
+			check:   windowRefusedSome,
+		},
+		{
 			name:    "one advisory that never answers is reported, the rest hydrate",
 			latency: 40 * time.Millisecond,
-			answer: func(_, _ int, id string) (int, string) {
+			answer: func(_, _ int, id string, _ time.Duration) (int, string) {
 				if id == stubborn {
 					return http.StatusBadGateway, ""
 				}
@@ -178,7 +198,7 @@ func TestHydration_RetryBudgetIsPerRecord(t *testing.T) {
 		{
 			name:    "Retry-After beyond what a scan honours is not waited for",
 			latency: 40 * time.Millisecond,
-			answer: func(_, _ int, id string) (int, string) {
+			answer: func(_, _ int, id string, _ time.Duration) (int, string) {
 				if id == stubborn {
 					return http.StatusTooManyRequests, "3600"
 				}
@@ -192,9 +212,23 @@ func TestHydration_RetryBudgetIsPerRecord(t *testing.T) {
 			},
 		},
 		{
+			name:    "an upstream that only ever answers 429 degrades every record, within the cap",
+			latency: 40 * time.Millisecond,
+			overlap: 1,
+			answer: func(int, int, string, time.Duration) (int, string) {
+				return http.StatusTooManyRequests, ""
+			},
+			wantFailed: -1,
+			check: func(t *testing.T, _ *upstream, clock *fakeClock, _ []string) {
+				if el := clock.now().Sub(start); el > phaseCap+time.Second {
+					t.Errorf("a rate limit that never lifts held the scan for %v, past the cap of %v", el, phaseCap)
+				}
+			},
+		},
+		{
 			name:    "a dead upstream degrades every record, fast",
 			latency: 40 * time.Millisecond,
-			answer: func(int, int, string) (int, string) {
+			answer: func(int, int, string, time.Duration) (int, string) {
 				return http.StatusServiceUnavailable, ""
 			},
 			wantFailed: -1,
@@ -210,7 +244,7 @@ func TestHydration_RetryBudgetIsPerRecord(t *testing.T) {
 		{
 			name:    "a dead upstream that drops connections degrades every record, fast",
 			latency: 40 * time.Millisecond,
-			answer: func(int, int, string) (int, string) {
+			answer: func(int, int, string, time.Duration) (int, string) {
 				return transportError, ""
 			},
 			wantFailed: -1,
@@ -223,7 +257,7 @@ func TestHydration_RetryBudgetIsPerRecord(t *testing.T) {
 		{
 			name:    "an upstream too slow for the phase cap degrades what it did not reach",
 			latency: time.Second,
-			answer: func(int, int, string) (int, string) {
+			answer: func(int, int, string, time.Duration) (int, string) {
 				return http.StatusOK, ""
 			},
 			wantFailed: -2, // some, not all
@@ -239,7 +273,11 @@ func TestHydration_RetryBudgetIsPerRecord(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			clock := &fakeClock{t: start, overlap: hydrateConcurrency}
+			overlap := tc.overlap
+			if overlap == 0 {
+				overlap = hydrateConcurrency
+			}
+			clock := &fakeClock{t: start, overlap: overlap}
 			up := &upstream{clock: clock, latency: tc.latency, answer: tc.answer}
 			ids := manyIDs(n)
 			out, failed := fetchVulnDetails(context.Background(), up.client(), "https://osv.invalid", nil, nil, ids, clock.defaults())
@@ -266,6 +304,55 @@ func TestHydration_RetryBudgetIsPerRecord(t *testing.T) {
 	}
 }
 
+// throttleWindow answers 429, with retryAfter, to every request from call 300
+// until d has passed since that call, and 200 otherwise.
+func throttleWindow(d time.Duration, retryAfter string) func(int, int, string, time.Duration) (int, string) {
+	var (
+		mu    sync.Mutex
+		begin time.Duration = -1
+	)
+	return func(call, _ int, _ string, elapsed time.Duration) (int, string) {
+		mu.Lock()
+		defer mu.Unlock()
+		if call == 300 {
+			begin = elapsed
+		}
+		if begin >= 0 && elapsed < begin+d {
+			return http.StatusTooManyRequests, retryAfter
+		}
+		return http.StatusOK, ""
+	}
+}
+
+// windowRefusedSome checks the window was long enough to matter: every record
+// hydrating (the table checks that) then means it was not taken for an outage.
+func windowRefusedSome(t *testing.T, up *upstream, clock *fakeClock, _ []string) {
+	t.Helper()
+	if up.total() <= 1450 {
+		t.Errorf("only %d requests: the rate-limit window refused nothing", up.total())
+	}
+}
+
+// The phase cap grows with the work, up to an absolute ceiling.
+func TestHydration_PhaseCap(t *testing.T) {
+	start := time.Unix(0, 0)
+	clock := &fakeClock{t: start}
+	tests := []struct {
+		ids  int
+		want time.Duration
+	}{
+		{1, 2*time.Minute + 100*time.Millisecond},
+		{1450, 2*time.Minute + 145*time.Second},
+		{7800, 15 * time.Minute},
+		{10000, 15 * time.Minute},
+	}
+	for _, tc := range tests {
+		if got := newHydration(clock.defaults(), tc.ids).deadline.Sub(start); got != tc.want {
+			t.Errorf("%d IDs: cap %v, want %v", tc.ids, got, tc.want)
+		}
+	}
+}
+
 func TestParseRetryAfter(t *testing.T) {
 	now := time.Date(2026, 12, 19, 8, 0, 0, 0, time.UTC)
 	tests := []struct {
@@ -280,6 +367,13 @@ func TestParseRetryAfter(t *testing.T) {
 		{"soon", 0},
 		{now.Add(7 * time.Second).Format(http.TimeFormat), 7 * time.Second},
 		{now.Add(-time.Minute).Format(http.TimeFormat), 0},
+		// Large values clamp, rather than overflowing to a negative wait
+		// that would slip under maxRetryAfter and retry at once.
+		{"9300000000", maxRetryAfterHeader},
+		{"9223372036854775807", maxRetryAfterHeader},
+		{"99999999999999999999999", maxRetryAfterHeader},
+		{"86400", maxRetryAfterHeader},
+		{"86401", maxRetryAfterHeader},
 	}
 	for _, tc := range tests {
 		if got := parseRetryAfter(tc.in, now); got != tc.want {

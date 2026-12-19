@@ -45,17 +45,19 @@ func (c *fakeClock) sleep(ctx context.Context, d time.Duration) error {
 	return nil
 }
 
-// policy retries each record after backoffs, within budget of waiting; the
+// policy retries each record after backoffs, within budget of waiting (after
+// failures and after 429s alike); the
 // phase-wide bounds are out of reach, so only the per-record ones act.
 func (c *fakeClock) policy(budget time.Duration, backoffs ...time.Duration) retryPolicy {
 	return retryPolicy{
-		backoffs:      backoffs,
-		recordBudget:  budget,
-		maxRetryAfter: time.Hour,
-		phaseBase:     time.Hour,
-		jitter:        func(d time.Duration) time.Duration { return d },
-		sleep:         c.sleep,
-		now:           c.now,
+		backoffs:       backoffs,
+		recordBudget:   budget,
+		throttleBudget: budget,
+		maxRetryAfter:  time.Hour,
+		phaseBase:      time.Hour,
+		jitter:         func(d time.Duration) time.Duration { return d },
+		sleep:          c.sleep,
+		now:            c.now,
 	}
 }
 

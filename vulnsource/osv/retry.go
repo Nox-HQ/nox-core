@@ -31,27 +31,36 @@ func (e retryableError) Unwrap() error { return e.err }
 
 // retryPolicy paces repeated attempts at advisory-detail fetches.
 //
-// Every bound but one is per record, so a hiccup late in a large hydration is
-// retried exactly like one in its first second. The phase-wide bounds exist so
-// that an upstream that is down fails the hydration in bounded time instead of
-// multiplying it by the retry count: the phase cap, and the dead-upstream
-// streak.
+// The record bounds are per record, so a hiccup late in a large hydration is
+// retried exactly like one in its first second. A failure (5xx, transport) and
+// a 429 are paced apart: a failure may mean the upstream is down, so it gets a
+// few quick retries; a 429 says the upstream is up and wants less load, so it
+// is waited out, for longer, and never taken for an outage. The phase-wide
+// bounds exist so that an upstream that is down fails the hydration in bounded
+// time instead of multiplying it by the retry count: the phase cap, and the
+// dead-upstream streak.
 type retryPolicy struct {
-	// backoffs[i] is the base wait before a record's retry i+1; its length is
-	// the retry count per record.
+	// backoffs[i] is the base wait before a record's retry i+1 after a
+	// failure; its length is the failure retry count per record. Waits after
+	// a 429 follow it too, staying at its last step once past its end.
 	backoffs []time.Duration
-	// recordBudget caps one record's total waiting, Retry-After included.
+	// recordBudget caps one record's total waiting after failures, Retry-After
+	// included.
 	recordBudget time.Duration
+	// throttleBudget caps one record's total waiting after 429s, Retry-After
+	// included. It is the longest rate-limit window a record rides out.
+	throttleBudget time.Duration
 	// maxRetryAfter is the longest Retry-After honoured. An upstream asking for
 	// longer has said it will not answer within this scan.
 	maxRetryAfter time.Duration
 	// phaseBase and phasePerID set the hydration's overall cap: base plus
 	// perID for each distinct ID, so it grows with the work a healthy upstream
-	// needs time for. Past it nothing is retried and nothing new is requested.
-	phaseBase, phasePerID time.Duration
+	// needs time for, up to phaseMax. Past it nothing is retried and nothing
+	// new is requested.
+	phaseBase, phasePerID, phaseMax time.Duration
 	// deadAfter is how many records in a row, with no answer from the upstream
-	// in between, may exhaust their retries before the upstream is taken to be
-	// down: then nothing is retried and the records not yet fetched fail at
+	// in between (a 429 is an answer), may exhaust their failure retries before
+	// the upstream is taken to be down: then nothing is retried and the records not yet fetched fail at
 	// once. Zero disables the check.
 	deadAfter int
 
@@ -60,20 +69,23 @@ type retryPolicy struct {
 	now    func() time.Time
 }
 
-// defaultRetry gives each record five retries, backing off exponentially from
-// about 250ms, within 20s of waiting; it caps the whole hydration at 2m plus
-// 100ms per advisory, and takes the upstream to be down after 16 records in a
-// row exhaust their retries.
+// defaultRetry gives each record five retries after failures, backing off
+// exponentially from about 250ms, within 20s of waiting, and rides out up to 2m
+// of 429s, honouring a Retry-After of up to 60s. It caps the whole hydration at
+// 2m plus 100ms per advisory, at most 15m, and takes the upstream to be down
+// after 16 records in a row exhaust their failure retries.
 func defaultRetry() retryPolicy {
 	return retryPolicy{
 		backoffs: []time.Duration{
 			250 * time.Millisecond, 500 * time.Millisecond, time.Second, 2 * time.Second, 4 * time.Second,
 		},
-		recordBudget:  20 * time.Second,
-		maxRetryAfter: 15 * time.Second,
-		phaseBase:     2 * time.Minute,
-		phasePerID:    100 * time.Millisecond,
-		deadAfter:     2 * hydrateConcurrency,
+		recordBudget:   20 * time.Second,
+		throttleBudget: 2 * time.Minute,
+		maxRetryAfter:  time.Minute,
+		phaseBase:      2 * time.Minute,
+		phasePerID:     100 * time.Millisecond,
+		phaseMax:       15 * time.Minute,
+		deadAfter:      2 * hydrateConcurrency,
 		jitter: func(d time.Duration) time.Duration {
 			// Spread by +/-25% so concurrent fetches that failed together
 			// do not retry together.
@@ -119,24 +131,28 @@ type hydration struct {
 }
 
 func newHydration(rp retryPolicy, ids int) *hydration {
+	phase := rp.phaseBase + time.Duration(ids)*rp.phasePerID
+	if rp.phaseMax > 0 {
+		phase = min(phase, rp.phaseMax)
+	}
 	return &hydration{
 		rp:       rp,
-		deadline: rp.now().Add(rp.phaseBase + time.Duration(ids)*rp.phasePerID),
+		deadline: rp.now().Add(phase),
 		limit:    newAdaptiveLimit(hydrateConcurrency),
 	}
 }
 
-// fetch fetches one advisory, retrying a retryable failure within the record's
-// own attempts and wait budget, the Retry-After the upstream asked for, and the
-// phase's bounds. A cancelled context stops it at once and returns the
-// context's error.
+// fetch fetches one advisory, retrying a failure within the record's own
+// attempts and wait budget, waiting out a 429 within its throttle budget, and
+// honouring the Retry-After the upstream asked for, all within the phase's
+// bounds. A cancelled context stops it at once and returns the context's error.
 func (h *hydration) fetch(ctx context.Context, client *http.Client, baseURL, id string) (vulnsource.Record, error) {
 	if err := h.mayStart(); err != nil {
 		return vulnsource.Record{}, err
 	}
-	var waited time.Duration
-	for attempt := 0; ; attempt++ {
-		rec, err := fetchVulnDetail(ctx, client, baseURL, id)
+	var failures, throttles retries
+	for {
+		rec, err := fetchVulnDetail(ctx, client, baseURL, id, h.rp.now)
 		if err == nil {
 			h.limit.observe(false)
 			h.answered()
@@ -153,24 +169,37 @@ func (h *hydration) fetch(ctx context.Context, client *http.Client, baseURL, id 
 			return vulnsource.Record{}, err
 		}
 		h.limit.observe(re.throttled)
-		wait, ok := h.nextWait(attempt, waited, re.retryAfter)
-		if !ok {
+
+		var wait time.Duration
+		var ok bool
+		if re.throttled {
+			// A 429 is an answer: the upstream is up and asks for less
+			// load. Running out of patience with it fails this record,
+			// which is reported, but says nothing about an outage.
+			h.answered()
+			if wait, ok = h.nextWait(&throttles, h.rp.throttleBudget, true, re.retryAfter); !ok {
+				return vulnsource.Record{}, err
+			}
+		} else if wait, ok = h.nextWait(&failures, h.rp.recordBudget, false, re.retryAfter); !ok {
 			h.exhausted()
 			return vulnsource.Record{}, err
 		}
 		if serr := h.rp.sleep(ctx, wait); serr != nil {
 			return vulnsource.Record{}, serr
 		}
-		waited += wait
 	}
+}
+
+// retries counts one kind of retry of one record, and the time spent waiting
+// for them.
+type retries struct {
+	n      int
+	waited time.Duration
 }
 
 // mayStart refuses a record the phase can no longer afford to request.
 func (h *hydration) mayStart() error {
-	h.mu.Lock()
-	down := h.down
-	h.mu.Unlock()
-	if down {
+	if h.isDown() {
 		return errUpstreamDown
 	}
 	if !h.rp.now().Before(h.deadline) {
@@ -179,24 +208,22 @@ func (h *hydration) mayStart() error {
 	return nil
 }
 
-// nextWait is the wait before retry attempt+1, or false when the record has no
-// retry left: its attempts or wait budget are spent, the upstream asked for a
-// longer pause than this scan will honour, the phase would run past its cap, or
-// the upstream has been taken to be down.
-func (h *hydration) nextWait(attempt int, waited, retryAfter time.Duration) (time.Duration, bool) {
-	if attempt >= len(h.rp.backoffs) || retryAfter > h.rp.maxRetryAfter {
+// nextWait is the wait before r's next retry, and records it in r; or false
+// when the record has no retry of this kind left: its attempts (failures only)
+// or wait budget are spent, the upstream asked for a longer pause than this
+// scan will honour, the phase would run past its cap, or the upstream has been
+// taken to be down.
+func (h *hydration) nextWait(r *retries, budget time.Duration, throttled bool, retryAfter time.Duration) (time.Duration, bool) {
+	steps := len(h.rp.backoffs)
+	if steps == 0 || retryAfter > h.rp.maxRetryAfter || (!throttled && r.n >= steps) || h.isDown() {
 		return 0, false
 	}
-	h.mu.Lock()
-	down := h.down
-	h.mu.Unlock()
-	if down {
+	wait := max(h.rp.jitter(h.rp.backoffs[min(r.n, steps-1)]), retryAfter)
+	if r.waited+wait > budget || h.rp.now().Add(wait).After(h.deadline) {
 		return 0, false
 	}
-	wait := max(h.rp.jitter(h.rp.backoffs[attempt]), retryAfter)
-	if waited+wait > h.rp.recordBudget || h.rp.now().Add(wait).After(h.deadline) {
-		return 0, false
-	}
+	r.n++
+	r.waited += wait
 	return wait, true
 }
 
@@ -224,21 +251,33 @@ func (h *hydration) isDown() bool {
 	return h.down
 }
 
+// maxRetryAfterHeader is where a Retry-After clamps: far past any wait a scan
+// honours, and far from where seconds overflow a time.Duration (~292 years).
+const maxRetryAfterHeader = 24 * time.Hour
+
 // parseRetryAfter reads a Retry-After header, in delay-seconds or as an
-// HTTP-date, as a wait from now. A missing, malformed or past value is zero.
+// HTTP-date, as a wait from now, at most maxRetryAfterHeader. A missing,
+// malformed or past value is zero.
 func parseRetryAfter(v string, now time.Time) time.Duration {
 	v = strings.TrimSpace(v)
 	if v == "" {
 		return 0
 	}
-	if secs, err := strconv.Atoi(v); err == nil {
-		if secs <= 0 {
-			return 0
+	if strings.Trim(v, "0123456789") == "" {
+		// Delay-seconds, which may be too large for any integer: clamp
+		// before converting, as a wrapped multiplication would be a
+		// negative wait that slips under every bound.
+		secs, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || secs > int64(maxRetryAfterHeader/time.Second) {
+			return maxRetryAfterHeader
 		}
 		return time.Duration(secs) * time.Second
 	}
+	if strings.HasPrefix(v, "-") {
+		return 0
+	}
 	if t, err := http.ParseTime(v); err == nil && t.After(now) {
-		return t.Sub(now)
+		return min(t.Sub(now), maxRetryAfterHeader)
 	}
 	return 0
 }
