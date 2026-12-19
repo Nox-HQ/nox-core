@@ -33,7 +33,8 @@ const batchLimit = 1000
 const batchConcurrency = 4
 
 // hydrateConcurrency bounds in-flight detail lookups so a large dependency tree
-// does not open hundreds of simultaneous connections to OSV.
+// does not open hundreds of simultaneous connections to OSV. It is a ceiling:
+// a 429 lowers the bound for the rest of the hydration (see adaptiveLimit).
 const hydrateConcurrency = 8
 
 // The batch wire types are exported deliberately. OSV's protocol is the
@@ -694,7 +695,6 @@ func needed(cache AdvisoryCache, result map[int][]vulnsource.Record) (ids []stri
 // severity.
 func fetchVulnDetails(ctx context.Context, client *http.Client, baseURL string, cache AdvisoryCache, validators map[string]string, ids []string, rp retryPolicy) (map[string]vulnsource.Record, []string) {
 	rp = rp.orDefault()
-	deadline := rp.now().Add(rp.budget)
 	unique := make(map[string]struct{}, len(ids))
 	for _, id := range ids {
 		if id != "" {
@@ -711,16 +711,18 @@ func fetchVulnDetails(ctx context.Context, client *http.Client, baseURL string, 
 		failed []string
 	)
 	out := make(map[string]vulnsource.Record, len(unique))
-	sem := make(chan struct{}, hydrateConcurrency)
+	h := newHydration(rp, len(unique))
 
 	for id := range unique {
 		wg.Add(1)
 		go func(id string) {
 			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
+			if err := h.limit.acquire(ctx); err != nil {
+				return // cancelled: nothing was observed about the source
+			}
+			defer h.limit.release()
 
-			detail, err := fetchVulnDetailRetrying(ctx, client, baseURL, id, rp, deadline)
+			detail, err := h.fetch(ctx, client, baseURL, id)
 			mu.Lock()
 			defer mu.Unlock()
 			if err != nil {
@@ -745,7 +747,7 @@ func fetchVulnDetails(ctx context.Context, client *http.Client, baseURL string, 
 	sort.Strings(failed)
 	if len(failed) > 0 {
 		slog.WarnContext(ctx, "OSV detail lookup failed for some advisories; severity may be under-reported",
-			"failed", len(failed), "total", len(unique))
+			"failed", len(failed), "total", len(unique), "upstream_down", h.isDown())
 	}
 	return out, failed
 }
@@ -772,14 +774,18 @@ func fetchVulnDetail(ctx context.Context, client *http.Client, baseURL, id strin
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return vulnsource.Record{}, retryableError{err}
+		return vulnsource.Record{}, retryableError{err: err}
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
 		err := fmt.Errorf("OSV vuln lookup for %s returned status %d", id, resp.StatusCode)
 		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= http.StatusInternalServerError {
-			return vulnsource.Record{}, retryableError{err}
+			return vulnsource.Record{}, retryableError{
+				err:        err,
+				throttled:  resp.StatusCode == http.StatusTooManyRequests,
+				retryAfter: parseRetryAfter(resp.Header.Get("Retry-After"), time.Now()),
+			}
 		}
 		return vulnsource.Record{}, err
 	}

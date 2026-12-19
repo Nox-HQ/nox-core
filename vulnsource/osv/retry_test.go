@@ -19,6 +19,10 @@ type fakeClock struct {
 	t      time.Time
 	slept  []time.Duration
 	onWait func()
+	// overlap, when above one, is how many waits run side by side: each
+	// advances the clock by its share, as concurrent waits overlap in real
+	// time rather than adding up.
+	overlap int
 }
 
 func (c *fakeClock) now() time.Time {
@@ -36,19 +40,31 @@ func (c *fakeClock) sleep(ctx context.Context, d time.Duration) error {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.t = c.t.Add(d)
+	c.t = c.t.Add(d / time.Duration(max(1, c.overlap)))
 	c.slept = append(c.slept, d)
 	return nil
 }
 
+// policy retries each record after backoffs, within budget of waiting; the
+// phase-wide bounds are out of reach, so only the per-record ones act.
 func (c *fakeClock) policy(budget time.Duration, backoffs ...time.Duration) retryPolicy {
 	return retryPolicy{
-		backoffs: backoffs,
-		budget:   budget,
-		jitter:   func(d time.Duration) time.Duration { return d },
-		sleep:    c.sleep,
-		now:      c.now,
+		backoffs:      backoffs,
+		recordBudget:  budget,
+		maxRetryAfter: time.Hour,
+		phaseBase:     time.Hour,
+		jitter:        func(d time.Duration) time.Duration { return d },
+		sleep:         c.sleep,
+		now:           c.now,
 	}
+}
+
+// defaults is defaultRetry on the fake clock, without jitter.
+func (c *fakeClock) defaults() retryPolicy {
+	rp := defaultRetry()
+	rp.jitter = func(d time.Duration) time.Duration { return d }
+	rp.sleep, rp.now = c.sleep, c.now
+	return rp
 }
 
 // detailServer answers the batch with one advisory, GO-1, and its detail with
@@ -153,8 +169,7 @@ func TestDetailFetch_CancellationStopsRetryingAndClaimsNothing(t *testing.T) {
 	}
 }
 
-// A dead upstream must not multiply scan time: retrying stops once the next
-// wait would run past the budget.
+// One record's retrying stops once its next wait would run past its budget.
 func TestDetailFetch_RetryTimeIsCapped(t *testing.T) {
 	var calls atomic.Int32
 	srv := detailServer(t, &calls, func(int32) int { return http.StatusBadGateway })
